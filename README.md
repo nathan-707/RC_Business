@@ -25,10 +25,19 @@ Progress is saved in the browser's localStorage.
 
 **Win** within 36 months by recovering the launch funding, opening the bar and kitchen and the Louisville location, averaging 40% utilization, and posting three profitable months in a row. **Lose** if cash runs out, the pilot fails, reputation collapses or time runs out.
 
+## Meetings and live play
+
+- **Venue meetings.** Each pilot venue, the flagship landlord and the Louisville broker is a fictional contact you meet in a cut scene. Your answers decide whether they let you in and whether you get lower rent, a different revenue share or bigger crowds. A refusal can be retried on the next turn.
+- **Live pit shift.** Instead of auto-running a turn, handle crashes, low batteries and signal drops in real time. Your result changes crashes, wear and turnout for that turn.
+- **Demo heat.** Drive an RC car yourself once per turn to earn signups, reputation or a demand boost.
+- **League and achievements.** Sponsor a driver in the RS200 Rally League and unlock achievements that add to your score.
+
 ## Code layout
 
 - `src/sim/data.ts` holds the business plan figures.
 - `src/sim/game.ts` is the simulation.
+- `src/sim/scenes.ts` holds the venue contacts and their dialogue.
+- `src/cutscene.ts` and `src/live.ts` render meetings and the real-time minigames.
 - `src/main.ts` and `src/track.ts` render the interface and the animated track.
 - `tests/game.test.ts` covers the simulation.
 

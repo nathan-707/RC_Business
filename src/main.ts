@@ -2,6 +2,9 @@ import './style.css';
 import * as D from './sim/data';
 import * as G from './sim/game';
 import { Track } from './track';
+import { cutscene } from './cutscene';
+import { playDemo, playShift } from './live';
+import { SCENES, sceneFor } from './sim/scenes';
 
 const SAVE = 'loose-rc-save-v1';
 const app = document.getElementById('app')!;
@@ -9,7 +12,7 @@ const toastEl = document.getElementById('toast')!;
 const track = new Track();
 const { money } = G;
 
-type Tab = 'ops' | 'sales' | 'fleet' | 'finance';
+type Tab = 'ops' | 'sales' | 'fleet' | 'finance' | 'league';
 let state: G.GameState | null = null;
 let tab: Tab = 'ops';
 let modal: '' | 'help' | 'report' | 'reset' = '';
@@ -111,12 +114,23 @@ function pilotScreen(s: G.GameState) {
   const last = p.results[p.results.length - 1];
   track.view = { mode: 'pilot', cars: 4, rigs: 4, spares: 1, speed: p.speedCap / 100, glass: false, bar: false, outdoor: pv.venue.kind === 'outdoor', busy: pv.heats / pv.capacity };
   const venues = D.PILOT_VENUES.map((v) => {
+    const unlocked = G.venueUnlocked(s, v);
+    const sc = sceneFor(v.id);
+    const deal = sc ? s.deals[sc.id] : undefined;
+    if (unlocked && sc && !G.hasAccess(s, v.id)) {
+      const err = G.canMeet(s, sc.id);
+      return `<button class="choice venue meet" data-act="meet" data-id="${sc.id}" ${err ? 'disabled' : ''}>
+      <b>${v.name}</b><small>${err ?? `Meet ${sc.name}, ${sc.role.toLowerCase()}, to get access.`}</small><em>${deal ? 'Turned down' : 'Meeting required'}</em></button>`;
+    }
     const ok = G.venueAvailable(s, v);
     const lock = v.kind === 'showcase' ? (p.showcaseDone ? 'Already held' : `Needs ${D.SHOWCASE_SIGNUPS} QR signups (${p.signups})`) : v.unlockTurn ? `Opens ${D.PILOT_DATES[v.unlockTurn - 1]}` : '';
-    const cost = v.rent + v.coi + (p.helper ? D.HELPER_RATE * D.PILOT_HOURS : 0);
+    const cost = G.venueCost(s, v);
+    const share = v.revShare ? Math.min(0.4, Math.max(0.05, v.revShare + G.termsFor(s, v.id).share)) : 0;
     return `<button class="choice venue ${v.id === p.venue ? 'on' : ''}" data-act="venue" data-id="${v.id}" ${ok ? '' : 'disabled'} aria-pressed="${v.id === p.venue}">
-      <b>${v.name}</b><small>${ok ? v.blurb : lock}</small><em>${money(cost)} to book${v.revShare ? ` + ${pct(v.revShare, 0)} share` : ''}</em></button>`;
+      <b>${v.name}</b><small>${ok ? v.blurb : lock}</small><em>${money(cost)} to book${share ? ` + ${pct(share, 0)} share` : ''}</em>
+      ${deal?.status === 'open' ? `<small class="pos">${G.describeTerms(deal.terms, !!v.revShare)}</small>` : ''}</button>`;
   }).join('');
+  const ready = G.venueAvailable(s, pv.venue);
   return `<main class="grid">
     <section class="col">
       <div class="card flush"><div class="track-slot"></div></div>
@@ -135,7 +149,7 @@ function pilotScreen(s: G.GameState) {
       ${over ? `<div class="card"><h2>Pilot window closed</h2><p>You met every gate. Raise your launch funding to continue.</p></div>` : `
       <div class="card">
         <h2>Book a pilot weekend</h2>
-        <p class="muted">Two 4-hour blocks on 4 rigs. Booking cost includes rent, a 1-day liability rider and the pit helper if hired.</p>
+        <p class="muted">Meet each venue's contact to unlock it. Two 4-hour blocks on 4 rigs. Booking cost includes rent, a 1-day liability rider and the pit helper if hired.</p>
         <div class="venues">${venues}</div>
       </div>
       <div class="card">
@@ -150,9 +164,17 @@ function pilotScreen(s: G.GameState) {
           <div><small>Sickness risk</small><b class="${pv.sickness >= D.PILOT_GATES.sickness ? 'neg' : 'pos'}">${pct(pv.sickness)}</b></div>
         </div>
         ${passed ? `<button class="primary big wide" data-act="finishPilot">Raise funding</button>` : ''}
-        <button class="${passed ? '' : 'primary '}big wide" data-act="pilotEvent" ${s.cash < pv.fixed ? 'disabled' : ''}>Run pilot weekend</button>
-        ${s.cash < pv.fixed ? `<p class="note neg">You need ${money(pv.fixed)} to book this. Pick a cheaper venue or drop the helper.</p>` : ''}
+        ${!ready ? (G.stuckInPilot(s)
+          ? `<p class="note">Every available contact turned you down.</p><button class="primary big wide" data-act="waitPilot">Regroup until next weekend</button>`
+          : `<p class="note">Meet a venue contact above to unlock your first booking.</p>`)
+        : `<div class="play-row">
+          <button class="${passed ? '' : 'primary '}big" data-act="liveShift" ${s.cash < pv.fixed ? 'disabled' : ''}>▶ Play live shift</button>
+          <button class="big" data-act="pilotEvent" ${s.cash < pv.fixed ? 'disabled' : ''}>Auto-run weekend</button>
+        </div>
+        <p class="muted">A good live shift cuts crashes and boosts turnout. Auto-run gives the normal result.</p>`}
+        ${ready && s.cash < pv.fixed ? `<p class="note neg">You need ${money(pv.fixed)} to book this. Pick a cheaper venue or drop the helper.</p>` : ''}
       </div>`}
+      ${demoCard(s)}
       <div class="card">
         <h2>Pit upgrades</h2>
         <div class="list">
@@ -202,7 +224,9 @@ function buildoutScreen(s: G.GameState) {
           <div><span>Monthly loan payment</span><b>${money(sum.payment)}</b></div>
           <div><span>Fixed costs (plan)</span><b>${money(D.PLAN_FIXED)}/mo</b></div>
         </div>
-        <button class="primary big wide" data-act="launch">Sign the lease and open</button>
+        ${G.hasAccess(s, 'flagship')
+          ? `<p class="note pos">Lease agreed with ${sceneFor('flagship')!.name}: ${G.describeTerms(G.termsFor(s, 'flagship'))}.</p><button class="primary big wide" data-act="launch">Sign the lease and open</button>`
+          : `<button class="primary big wide" data-act="meet" data-id="landlord">Meet the landlord, ${sceneFor('flagship')!.name}</button>`}
       </div>
     </section>
   </main>`;
@@ -276,6 +300,11 @@ function fleetTab(s: G.GameState) {
     const st = G.upgradeStatus(s, u);
     const fin = u.id === 'bar' && (st === null || st === 'Not enough cash');
     const down = u.cost * D.BAR_DOWN;
+    if (st === 'Meet the broker first') {
+      const err = G.canMeet(s, 'louisville');
+      return `<div class="item"><div><b>${u.name} · ${money(u.cost)}</b><small>${u.blurb}</small></div>
+      <div class="btns"><button class="primary" data-act="meet" data-id="louisville" ${err ? 'disabled' : ''}>${err ?? 'Meet the broker'}</button></div></div>`;
+    }
     return `<div class="item"><div><b>${u.name} · ${money(u.cost)}</b><small>${u.blurb}</small></div>
       <div class="btns"><button data-act="upgrade" data-id="${u.id}" ${st ? 'disabled' : ''}>${st ?? 'Buy'}</button>
       ${fin ? `<button data-act="finance" ${s.cash < down ? 'disabled' : ''} title="30% down, rest over 36 months">Finance (${money(down)} down)</button>` : ''}</div></div>`;
@@ -316,6 +345,26 @@ function financeTab(s: G.GameState, f: G.Forecast) {
     <table class="ledger">${D.PRODUCTS.map((p) => `<tr><td>${p.name}</td><td>${money(p.price)} · $${p.perHeat.toFixed(2)}/heat</td></tr>`).join('')}</table>`;
 }
 
+function demoCard(s: G.GameState) {
+  const ok = G.canDemo(s);
+  return `<div class="card demo"><div><h2>Demo heat</h2><p class="muted">${s.phase === 'pilot' ? 'Drive a car yourself to attract QR signups and build reputation.' : 'Drive a showcase lap to build buzz for this month.'} Once per turn.</p></div>
+    <button class="big" data-act="demo" ${ok ? '' : 'disabled'}>${ok ? '🏁 Drive' : 'Done this turn'}</button></div>`;
+}
+
+function leagueTab(s: G.GameState) {
+  const rows = [...s.league].sort((a, b) => b.points - a.points);
+  const top = Math.max(1, rows[0].points);
+  return `<h3>RS200 Rally League</h3>
+    <p class="muted">${s.ops.leagueNights ? `Season ends in month ${Math.ceil(s.month / 3) * 3}. Each finished season lifts reputation.` : 'Turn on league nights in Sales to start a season.'}</p>
+    <p class="muted">${s.sponsored ? `You sponsor <b>${s.sponsored}</b>. A title pays $3,000 and +3 reputation.` : `Sponsor a driver for ${money(G.SPONSOR_COST)}. If they win the season, you earn $3,000 and +3 reputation.`}</p>
+    <ol class="standings">${rows.map((d, i) => `<li><span>${i + 1}</span><i style="background:${d.color}"></i><b>${d.name}</b><div class="bar"><i style="width:${(d.points / top) * 100}%;background:${d.color}"></i></div><em>${d.points}</em>
+      ${s.sponsored === d.name ? '<span class="pos">★</span>' : `<button data-act="sponsor" data-id="${d.name}" ${s.sponsored || !s.ops.leagueNights || s.cash < G.SPONSOR_COST ? 'disabled' : ''}>Sponsor</button>`}</li>`).join('')}</ol>
+    <h3>Achievements · ${s.achievements.length} / ${G.ACHIEVEMENTS.length}</h3>
+    <div class="badges">${G.ACHIEVEMENTS.map((a) => `<div class="badge ${s.achievements.includes(a.id) ? 'got' : ''}"><b>${a.name}</b><small>${a.desc}</small></div>`).join('')}</div>
+    <h3>Venue partners</h3>
+    <ul class="log">${SCENES.filter((sc) => s.deals[sc.id]?.status === 'open').map((sc) => `<li>${sc.name} · ${sc.place} · ${G.describeTerms(s.deals[sc.id].terms, sc.id === 'foodhall' || sc.id === 'hubhaus')}</li>`).join('') || '<li>None yet.</li>'}</ul>`;
+}
+
 function operateScreen(s: G.GameState) {
   const f = G.forecast(s);
   const rev = G.sum(G.revenueLines(f));
@@ -325,8 +374,8 @@ function operateScreen(s: G.GameState) {
   const util = f.capacity ? f.heats / f.capacity : 0;
   track.view = { mode: 'flagship', cars: Math.max(1, Math.round(act * Math.min(1, 0.3 + util * 1.5))), rigs: s.rigs, spares: s.cars - act, speed: s.ops.speedCap / 100, glass: G.hasUp(s, 'glass'), bar: G.hasUp(s, 'bar'), outdoor: false, busy: util * 1.6, surface: D.SURFACES.find((x) => x.id === s.build.surface)!.name };
   const t = tips(s, f);
-  const tabs: [Tab, string][] = [['ops', 'Operations'], ['sales', 'Sales'], ['fleet', 'Fleet & upgrades'], ['finance', 'Finance']];
-  const body = tab === 'ops' ? opsTab(s) : tab === 'sales' ? salesTab(s, f) : tab === 'fleet' ? fleetTab(s) : financeTab(s, f);
+  const tabs: [Tab, string][] = [['ops', 'Operations'], ['sales', 'Sales'], ['fleet', 'Fleet & upgrades'], ['league', 'League'], ['finance', 'Finance']];
+  const body = tab === 'ops' ? opsTab(s) : tab === 'sales' ? salesTab(s, f) : tab === 'fleet' ? fleetTab(s) : tab === 'league' ? leagueTab(s) : financeTab(s, f);
   const last = s.history[s.history.length - 1];
   return `<main class="grid">
     <section class="col">
@@ -351,9 +400,10 @@ function operateScreen(s: G.GameState) {
     <section class="col">
       <div class="card sticky">
         <div class="row"><div><small class="muted">Next month</small><h2>${G.monthLabel(s.month)}</h2></div>
-        <button class="primary big" data-act="next">Run month ${s.month} →</button></div>
+        <div class="btns"><button class="primary big" data-act="liveShift">▶ Live shift</button><button class="big" data-act="next">Auto-run month ${s.month}</button></div></div>
         ${t.length ? `<ul class="tips">${t.slice(0, 4).map((x) => `<li>${x}</li>`).join('')}</ul>` : `<p class="muted">Everything looks on track.</p>`}
       </div>
+      ${demoCard(s)}
       <div class="card">
         <div class="tabs" role="tablist">${tabs.map(([id, n]) => `<button role="tab" aria-selected="${tab === id}" class="${tab === id ? 'on' : ''}" data-act="tab" data-id="${id}">${n}</button>`).join('')}</div>
         <div class="tabbody">${body}</div>
@@ -385,6 +435,7 @@ function endScreen(s: G.GameState) {
 }
 
 function modalView(s: G.GameState | null) {
+  if (s?.meeting) return cutscene(s);
   if (s?.phase === 'operate' && s.decision && modal !== 'report') {
     const d = s.decision;
     return `<div class="overlay"><div class="modal" role="dialog" aria-modal="true" aria-label="${d.title}"><p class="eyebrow">Decision</p><h2>${d.title}</h2><p>${d.body}</p>
@@ -392,6 +443,8 @@ function modalView(s: G.GameState | null) {
   }
   if (modal === 'help') return `<div class="overlay"><div class="modal" role="dialog" aria-modal="true" aria-label="How to play"><h2>How to play</h2>
     <ol class="help">
+      <li><b>Meetings.</b> Meet each venue's contact and choose what to say. Your answers decide whether the venue opens and on what terms.</li>
+      <li><b>Live play.</b> Play a live pit shift to handle crashes and battery swaps, or drive a demo heat yourself.</li>
       <li><b>Pilot.</b> Book venues around Elizabethtown, set a price and novice speed cap, and run up to ${D.PILOT_TURNS} pilot weekends. Hit 600 paid heats and the quality gates.</li>
       <li><b>Buildout.</b> Choose your funding, location, track surface and equipment. The default budget matches the business plan exactly.</li>
       <li><b>Flagship.</b> Each turn is one month. Turn on leagues, memberships and private events, manage staff and marketing, and keep the fleet maintained.</li>
@@ -422,7 +475,7 @@ function selectorFor(el: HTMLElement): string | null {
 function render() {
   const y = window.scrollY;
   const prev = document.activeElement as HTMLElement | null;
-  const hadModal = !!app.querySelector('.modal');
+  const hadModal = !!app.querySelector('.modal, .cutscene');
   const focusSel = prev && app.contains(prev) ? selectorFor(prev) : null;
   const capexY = app.querySelector('.capex')?.scrollTop ?? 0;
   const s = state;
@@ -436,21 +489,27 @@ function render() {
   app.querySelector('.track-slot')?.appendChild(track.canvas);
   const cx = app.querySelector('.capex'); if (cx) cx.scrollTop = capexY;
   window.scrollTo(0, y);
-  const dlg = app.querySelector<HTMLElement>('.modal');
+  const dlg = app.querySelector<HTMLElement>('.modal, .cutscene');
   if (dlg) {
-    for (const c of Array.from(app.children)) if (!c.classList.contains('overlay')) (c as HTMLElement).inert = true;
+    for (const c of Array.from(app.children)) if (!c.classList.contains('overlay') && !c.classList.contains('cutscene')) (c as HTMLElement).inert = true;
     const inside = focusSel ? dlg.querySelector<HTMLElement>(focusSel) : null;
-    (inside ?? dlg.querySelector<HTMLElement>('button.primary, button'))?.focus({ preventScroll: true });
+    (inside ?? dlg.querySelector<HTMLElement>('button.primary, button:not(:disabled)'))?.focus({ preventScroll: true });
   } else if (focusSel && !hadModal) {
     (app.querySelector(focusSel) as HTMLElement | null)?.focus({ preventScroll: true });
   } else if (hadModal) {
-    app.querySelector<HTMLElement>('[data-act=next], [data-act=pilotEvent], [data-act=start]')?.focus({ preventScroll: true });
+    app.querySelector<HTMLElement>('[data-act=liveShift], [data-act=next], [data-act=pilotEvent], [data-act=launch], [data-act=start]')?.focus({ preventScroll: true });
   }
 }
 
+let seenAch = 0;
 function commit(err?: string | null, ok?: string) {
-  if (err) toast(err);
+  const n = state?.achievements.length ?? 0;
+  if (state && n > seenAch && !err) {
+    const a = G.ACHIEVEMENTS.find((x) => x.id === state!.achievements[n - 1]);
+    toast(`🏆 ${a?.name}${ok ? ` · ${ok}` : ''}`, true);
+  } else if (err) toast(err);
   else if (ok) toast(ok, true);
+  seenAch = n;
   save();
   render();
 }
@@ -462,8 +521,8 @@ app.addEventListener('click', (e) => {
   const s = state;
   switch (act) {
     case 'scenario': scenario = id as D.Scenario; return render();
-    case 'start': state = G.newGame(scenario); tab = 'ops'; modal = 'help'; window.scrollTo(0, 0); return commit();
-    case 'continue': state = load(); try { const t = localStorage.getItem(SAVE + '-tab') as Tab; if (['ops', 'sales', 'fleet', 'finance'].includes(t)) tab = t; } catch { /* ignore */ } return render();
+    case 'start': toastEl.classList.remove('show'); state = G.newGame(scenario); seenAch = 0; tab = 'ops'; modal = 'help'; window.scrollTo(0, 0); return commit();
+    case 'continue': state = load(); seenAch = state?.achievements.length ?? 0; try { const t = localStorage.getItem(SAVE + '-tab') as Tab; if (['ops', 'sales', 'fleet', 'finance', 'league'].includes(t)) tab = t; } catch { /* ignore */ } return render();
     case 'help': modal = 'help'; return render();
     case 'close': modal = ''; return render();
     case 'reset': modal = 'reset'; return render();
@@ -473,6 +532,15 @@ app.addEventListener('click', (e) => {
   if (!s) return;
   switch (act) {
     case 'venue': s.pilot.venue = id; return commit();
+    case 'meet': toastEl.classList.remove('show'); return commit(G.startMeeting(s, id));
+    case 'nextBeat': G.advanceMeeting(s); return commit();
+    case 'choose': return commit(G.chooseMeeting(s, Number(id)));
+    case 'closeMeeting': G.closeMeeting(s); return commit();
+    case 'leaveMeeting': G.leaveMeeting(s); return commit();
+    case 'waitPilot': return commit(G.waitPilotTurn(s));
+    case 'liveShift': return startLive(s);
+    case 'demo': return startDemo(s);
+    case 'sponsor': return commit(G.sponsorDriver(s, id), `Sponsoring ${id}`);
     case 'toggle':
       if (key === 'pilot.helper') s.pilot.helper = !s.pilot.helper;
       else { const k = key.slice(4) as keyof G.Ops; G.setOps(s, k, !s.ops[k] as never); }
@@ -501,6 +569,41 @@ app.addEventListener('click', (e) => {
   }
 });
 
+function startLive(s: G.GameState) {
+  const pilot = s.phase === 'pilot';
+  app.inert = true;
+  playShift({
+    cars: pilot ? 4 : G.activeRigs(s),
+    crashRate: pilot ? G.pilotPreview(s).crash : G.opsCrash(s),
+    spares: pilot ? 1 : s.cars - G.activeRigs(s),
+    onDone: (perf) => {
+      app.inert = false;
+      if (perf === null) return render();
+      const res = G.applyLive(s, perf);
+      if (pilot) {
+        const r = G.runPilotEvent(s);
+        return typeof r === 'string' ? commit(r) : commit(null, `${res.label} · ${r.heats} heats · ${money(r.profit)}`);
+      }
+      const r = G.nextMonth(s);
+      if (typeof r === 'string') return commit(r);
+      r.news.unshift(`${res.label} on the live pit shift.`);
+      if (s.phase === 'operate') modal = 'report';
+      commit();
+    },
+  });
+}
+
+function startDemo(s: G.GameState) {
+  app.inert = true;
+  playDemo({
+    onDone: (r) => {
+      app.inert = false;
+      if (!r) return render();
+      commit(null, G.applyDemo(s, r.laps, r.crashes));
+    },
+  });
+}
+
 app.addEventListener('input', (e) => {
   const el = e.target as HTMLInputElement;
   const key = el.dataset.range;
@@ -528,6 +631,11 @@ app.addEventListener('change', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (state?.meeting && /^[1-3]$/.test(e.key)) {
+    const b = app.querySelector<HTMLButtonElement>(`[data-act=choose][data-n="${e.key}"]`);
+    if (b && !b.disabled) b.click();
+    return;
+  }
   if (e.key === 'Escape' && modal && (!state?.decision || modal === 'report')) { modal = ''; render(); }
 });
 

@@ -1,4 +1,5 @@
 import * as D from './data';
+import { SCENES, sceneFor, type Scene, type Terms } from './scenes';
 
 export type Phase = 'pilot' | 'buildout' | 'operate' | 'won' | 'lost';
 
@@ -124,7 +125,20 @@ export interface GameState {
   outcome: string;
   louisvilleMonths: number;
   condition: number;
+  deals: Record<string, Deal>;
+  meeting: Meeting | null;
+  live: LiveResult | null;
+  demoTurn: number;
+  achievements: string[];
+  league: LeagueDriver[];
+  liveShifts: number;
+  sponsored?: string | null;
 }
+
+export interface Deal { status: 'open' | 'refused'; terms: Terms; retryAt: number; great: boolean }
+export interface Meeting { scene: string; beat: number; rapport: number; terms: Terms; reply: string | null; done: boolean }
+export interface LiveResult { score: number; label: string }
+export interface LeagueDriver { name: string; points: number; color: string }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const round2 = (v: number) => Math.round(v * 100) / 100;
@@ -161,12 +175,152 @@ export function newGame(scenario: D.Scenario = 'base', seed = Date.now()): GameS
     outcome: '',
     louisvilleMonths: 0,
     condition: 100,
+    deals: {}, meeting: null, live: null, demoTurn: -1, achievements: [],
+    league: LEAGUE_NAMES.map((name, i) => ({ name, points: 0, color: LEAGUE_COLORS[i] })),
+    liveShifts: 0,
   };
 }
 
 // ---------------- Pilot ----------------
 
+const LEAGUE_NAMES = ['Ava R.', 'Cole M.', 'Jess T.', 'Owen P.', 'Mia L.', 'Sam K.'];
+const LEAGUE_COLORS = ['#f1f5f9', '#ef4444', '#38bdf8', '#facc15', '#22c55e', '#f97316'];
+
+// ---------------- Meetings ----------------
+
+const baseTerms = (): Terms => ({ rent: 1, share: 0, draw: 1 });
+export function clock(s: GameState) { return s.phase === 'pilot' ? s.pilot.turn : 100 + s.month + (s.phase === 'buildout' ? -1 : 0); }
+export function dealFor(s: GameState, venue: string): Deal | undefined {
+  const sc = sceneFor(venue);
+  return sc ? s.deals[sc.id] : undefined;
+}
+export function hasAccess(s: GameState, venue: string) {
+  const sc = sceneFor(venue);
+  return !sc || s.deals[sc.id]?.status === 'open';
+}
+export function termsFor(s: GameState, venue: string): Terms {
+  const d = dealFor(s, venue);
+  return d?.status === 'open' ? d.terms : baseTerms();
+}
+export function canMeet(s: GameState, sceneId: string): string | null {
+  const sc = SCENES.find((x) => x.id === sceneId);
+  if (!sc) return 'Unknown contact.';
+  const d = s.deals[sceneId];
+  if (d?.status === 'open') return 'You already have a deal.';
+  if (d?.status === 'refused' && clock(s) < d.retryAt) return `${sc.name} will meet again later.`;
+  if (sceneId === 'landlord' && s.phase !== 'buildout') return 'Unavailable.';
+  if (sceneId === 'louisville' && (s.phase !== 'operate' || s.month < D.LOUISVILLE_MONTH)) return `Available from month ${D.LOUISVILLE_MONTH}.`;
+  if (sceneId !== 'landlord' && sceneId !== 'louisville') {
+    if (s.phase !== 'pilot') return 'Unavailable.';
+    const v = D.PILOT_VENUES.find((x) => x.id === sc.venues[0])!;
+    if (v.unlockTurn && s.pilot.turn < v.unlockTurn) return `Available ${D.PILOT_DATES[v.unlockTurn - 1]}.`;
+  }
+  return null;
+}
+export function startMeeting(s: GameState, sceneId: string): string | null {
+  const err = canMeet(s, sceneId);
+  if (err) return err;
+  s.meeting = { scene: sceneId, beat: -1, rapport: 0, terms: baseTerms(), reply: null, done: false };
+  return null;
+}
+export function currentScene(s: GameState): Scene | undefined {
+  return s.meeting ? SCENES.find((x) => x.id === s.meeting!.scene) : undefined;
+}
+export function advanceMeeting(s: GameState) {
+  const m = s.meeting, sc = currentScene(s);
+  if (!m || !sc || m.done) return;
+  if (m.beat >= 0 && m.reply === null) return;
+  m.reply = null;
+  m.beat++;
+  if (m.beat >= sc.beats.length) finishMeeting(s);
+}
+export function choiceOrder(sceneId: string, beat: number) {
+  let h = beat * 7;
+  for (const ch of sceneId) h = (h * 31 + ch.charCodeAt(0)) % 997;
+  const orders = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0], [0, 2, 1], [1, 0, 2]];
+  return orders[h % orders.length];
+}
+export function chooseMeeting(s: GameState, i: number): string | null {
+  const m = s.meeting, sc = currentScene(s);
+  if (!m || !sc || m.done || m.beat < 0 || m.reply !== null) return 'No choice to make.';
+  const ch = sc.beats[m.beat].choices[i];
+  if (!ch) return 'Unknown choice.';
+  if (ch.cost && s.cash < ch.cost) return 'Not enough cash.';
+  if (ch.cost) s.cash = round2(s.cash - ch.cost);
+  if (ch.rep) s.reputation = clamp(s.reputation + ch.rep, 0, 100);
+  m.rapport += ch.rapport;
+  if (ch.terms) {
+    m.terms.rent = clamp(m.terms.rent + (ch.terms.rent ?? 0), 0, 2);
+    m.terms.share = clamp(m.terms.share + (ch.terms.share ?? 0), -0.1, 0.1);
+    m.terms.draw = clamp(m.terms.draw + (ch.terms.draw ?? 0), 0.8, 1.5);
+  }
+  m.reply = ch.reply;
+  return null;
+}
+function finishMeeting(s: GameState) {
+  const m = s.meeting!, sc = currentScene(s)!;
+  m.done = true;
+  if (m.rapport >= sc.pass) {
+    const great = m.rapport >= sc.great;
+    const terms = { ...m.terms };
+    if (great) {
+      terms.draw = clamp(terms.draw + 0.1, 0.8, 1.6);
+      if (sc.id === 'landlord' || sc.id === 'louisville') terms.rent = clamp(terms.rent - 0.03, 0, 2);
+      else terms.rent = clamp(terms.rent - 0.1, 0, 2);
+    }
+    s.deals[sc.id] = { status: 'open', terms, retryAt: 0, great };
+    s.log.unshift(`${sc.name} opened ${sc.place} to you${great ? ' on great terms' : ''}.`);
+    if (s.phase === 'pilot' && !hasAccess(s, s.pilot.venue)) s.pilot.venue = sc.venues[0];
+    unlock(s, 'handshake');
+    if (great) unlock(s, 'closer');
+  } else {
+    // The landlord can be revisited right away so the buildout is never stuck.
+    const retryAt = sc.id === 'landlord' ? clock(s) : clock(s) + 1;
+    s.deals[sc.id] = { status: 'refused', terms: baseTerms(), retryAt, great: false };
+    s.log.unshift(`${sc.name} turned you down at ${sc.place}.`);
+  }
+}
+export function closeMeeting(s: GameState) {
+  if (s.meeting && !s.meeting.done) return;
+  s.meeting = null;
+}
+export function leaveMeeting(s: GameState) {
+  // Walking out mid-meeting counts as a refusal.
+  if (s.meeting && !s.meeting.done && s.meeting.beat >= 0) {
+    s.meeting.rapport = -99;
+    finishMeeting(s);
+  }
+  s.meeting = null;
+}
+export function stuckInPilot(s: GameState) {
+  if (s.phase !== 'pilot' || pilotPassed(s)) return false;
+  const open = D.PILOT_VENUES.filter((v) => venueUnlocked(s, v));
+  if (open.some((v) => venueAvailable(s, v))) return false;
+  return !open.some((v) => { const sc = sceneFor(v.id); return sc && canMeet(s, sc.id) === null; });
+}
+export function waitPilotTurn(s: GameState): string | null {
+  if (!stuckInPilot(s)) return 'You still have venues to try.';
+  s.log.unshift('You spent a weekend regrouping after being turned down.');
+  advancePilot(s);
+  return null;
+}
+
+export function describeTerms(t: Terms, share = false) {
+  const out: string[] = [];
+  if (!share && Math.abs(t.rent - 1) > 0.001) out.push(`${t.rent < 1 ? '' : '+'}${Math.round((t.rent - 1) * 100)}% rent`);
+  if (share && Math.abs(t.share) > 0.001) out.push(`${t.share > 0 ? '+' : ''}${Math.round(t.share * 100)}% revenue share`);
+  if (Math.abs(t.draw - 1) > 0.001) out.push(`${t.draw > 0 ? '+' : ''}${Math.round((t.draw - 1) * 100)}% turnout`);
+  return out.length ? out.join(' · ') : 'Standard terms';
+}
+
+export function venueUnlocked(s: GameState, v: D.PilotVenue): boolean {
+  if (v.unlockTurn && s.pilot.turn < v.unlockTurn) return false;
+  if (v.kind === 'showcase') return s.pilot.signups >= D.SHOWCASE_SIGNUPS && !s.pilot.showcaseDone;
+  return true;
+}
+
 export function venueAvailable(s: GameState, v: D.PilotVenue): boolean {
+  if (!hasAccess(s, v.id)) return false;
   if (v.unlockTurn && s.pilot.turn < v.unlockTurn) return false;
   if (v.kind === 'showcase') return s.pilot.signups >= D.SHOWCASE_SIGNUPS && !s.pilot.showcaseDone;
   return true;
@@ -202,6 +356,10 @@ export function sicknessFor(speedCap: number, goggles: boolean): number {
   return base + (goggles ? 0.05 : 0.015) * x + Math.max(0, x - 0.5) * (goggles ? 0.1 : 0.03);
 }
 
+export function venueCost(s: GameState, v: D.PilotVenue, helper = s.pilot.helper) {
+  return Math.round(v.rent * termsFor(s, v.id).rent) + v.coi + (helper ? D.HELPER_RATE * D.PILOT_HOURS : 0);
+}
+
 export function pilotPreview(s: GameState) {
   const p = s.pilot;
   const v = D.PILOT_VENUES.find((x) => x.id === p.venue)!;
@@ -210,12 +368,15 @@ export function pilotPreview(s: GameState) {
   const capacity = Math.round(D.PILOT_RIGS * D.HEATS_PER_RIG_HOUR * D.PILOT_HOURS * (p.helper ? 1 : 0.6));
   const scen = D.SCENARIOS[s.scenario].demand[0];
   const scenAdj = 1 + (scen - 1) * 0.4;
-  const visitors = v.draw * (1 + p.awareness) * scenAdj * (winter && v.kind === 'indoor' ? 0.95 : 1);
+  const terms = termsFor(s, v.id);
+  const live = s.live ? s.live.score : 0;
+  const visitors = v.draw * terms.draw * (1 + p.awareness) * scenAdj * (winter && v.kind === 'indoor' ? 0.95 : 1);
   let crash = crashRateFor(p.speedCap);
   if (has('spurs')) crash *= 0.8;
   if (winter && !has('lipo')) crash *= 1.2;
   if (v.kind === 'outdoor' && !has('ozite')) crash *= 1.15;
   if (!p.helper) crash *= 1.25;
+  crash *= 1 - live * 0.25;
   let sickness = sicknessFor(p.speedCap, true);
   if (has('layout')) sickness *= 0.7;
   const thrill = clamp((p.speedCap - 20) / 40, -0.4, 0.6);
@@ -227,12 +388,13 @@ export function pilotPreview(s: GameState) {
   repeat = clamp(repeat, 0.05, 0.8);
   const buyers = visitors * wtp;
   const demand = buyers * (1 + repeat);
-  const heats = Math.min(capacity, demand);
+  const heats = Math.min(capacity, demand * (1 + live * 0.1));
   const avgPrice = has('bundles') ? p.price * (1 - repeat * 0.1) : p.price;
   const revenue = heats * avgPrice;
-  const fixed = v.rent + v.coi + (p.helper ? D.HELPER_RATE * D.PILOT_HOURS : 0);
+  const fixed = venueCost(s, v);
   const variable = heats * (D.LINER_COST + D.WEAR_BASE * (crash / 0.03) + avgPrice * D.CARD_PCT + D.CARD_FIXED);
-  const costs = fixed + variable + revenue * v.revShare;
+  const share = v.revShare ? clamp(v.revShare + terms.share, 0.05, 0.4) : 0;
+  const costs = fixed + variable + revenue * share;
   return { venue: v, capacity, heats, crash, sickness, wtp, repeat, revenue, costs, profit: revenue - costs, fixed };
 }
 
@@ -240,7 +402,8 @@ export function runPilotEvent(s: GameState): PilotResult | string {
   if (s.phase !== 'pilot') return 'The pilot is over.';
   const p = s.pilot;
   const v = D.PILOT_VENUES.find((x) => x.id === p.venue);
-  if (!v || !venueAvailable(s, v)) return 'That venue is not available.';
+  if (s.meeting) return 'Finish your meeting first.';
+  if (!v || !venueAvailable(s, v)) return 'Meet the venue contact before booking this venue.';
   const pv = pilotPreview(s);
   if (s.cash < pv.fixed) return `You need $${pv.fixed} to book this event.`;
   const notes: string[] = [];
@@ -250,6 +413,7 @@ export function runPilotEvent(s: GameState): PilotResult | string {
     s.cash = round2(s.cash - costs);
     const r: PilotResult = { turn: p.turn, venue: v.name, price: p.price, heats: 0, capacity: pv.capacity, revenue: 0, costs, profit: -costs, crash: 0, repeat: 0, sickness: 0, wtp: 0, cancelled: true, notes: ['Rain cancelled the outdoor pop-up.'] };
     p.results.push(r);
+    s.live = null;
     advancePilot(s);
     return r;
   }
@@ -274,6 +438,8 @@ export function runPilotEvent(s: GameState): PilotResult | string {
   const r: PilotResult = { turn: p.turn, venue: v.name, price: p.price, heats, capacity: pv.capacity, revenue, costs, profit: revenue - costs, crash, repeat, sickness, wtp, cancelled: false, notes };
   s.cash = round2(s.cash + r.profit);
   p.results.push(r);
+  s.live = null;
+  if (heats >= pv.capacity) unlock(s, 'soldout');
   p.signups += Math.round(heats * 0.35);
   p.awareness = Math.min(0.35, p.awareness + 0.04);
   const quality = (repeat - 0.35) * 20 - Math.max(0, crash - 0.04) * 60 - Math.max(0, sickness - 0.05) * 60;
@@ -285,9 +451,9 @@ export function runPilotEvent(s: GameState): PilotResult | string {
 function advancePilot(s: GameState) {
   s.pilot.turn += 1;
   const v = D.PILOT_VENUES.find((x) => x.id === s.pilot.venue);
-  if (!v || !venueAvailable(s, v)) s.pilot.venue = 'sportsplex';
+  if (!v || !venueAvailable(s, v)) s.pilot.venue = D.PILOT_VENUES.find((x) => venueAvailable(s, x))?.id ?? 'sportsplex';
   if (s.cash < 0) return lose(s, 'The pilot ran out of cash.');
-  const cheapest = Math.min(...D.PILOT_VENUES.filter((x) => venueAvailable(s, x)).map((x) => x.rent + x.coi));
+  const cheapest = Math.min(...D.PILOT_VENUES.filter((x) => venueUnlocked(s, x)).map((x) => venueCost(s, x, false)));
   if (s.cash < cheapest && !pilotPassed(s)) return lose(s, 'The pilot ran out of cash to book another event.');
   if (s.pilot.turn > D.PILOT_TURNS && !pilotPassed(s)) {
     lose(s, 'The pilot window closed before you met every validation gate.');
@@ -360,6 +526,7 @@ export function buildoutSummary(b: Buildout) {
 
 export function launch(s: GameState): string | null {
   if (s.phase !== 'buildout') return 'Unavailable.';
+  if (!hasAccess(s, 'flagship')) return 'Meet the landlord before signing the lease.';
   const b = buildoutSummary(s.build);
   if (b.reserve < 0) return 'Buildout costs more than the funding.';
   s.launchFunding = b.funding;
@@ -372,6 +539,7 @@ export function launch(s: GameState): string | null {
   s.batteries = s.build.skipped.includes('packs') ? 8 : 24;
   s.month = 1;
   s.phase = 'operate';
+  unlock(s, 'grandopening');
   s.awareness = s.build.skipped.includes('opening') ? 0.85 : 1;
   if (s.build.skipped.includes('contingency')) {
     const overrun = Math.round(2000 + rand(s) * 6000);
@@ -414,7 +582,7 @@ export function fixedCosts(s: GameState): Line[] {
   const o = s.ops;
   const hrs = hoursOption(s).week / D.BASE_HOURS_WEEK;
   return [
-    { label: 'Lease & NNN', amount: D.RENT },
+    { label: 'Lease & NNN', amount: D.RENT * termsFor(s, 'flagship').rent },
     { label: 'Utilities & fiber', amount: D.FIXED.utilities * (0.7 + 0.3 * hrs) },
     { label: 'Insurance', amount: D.FIXED.insurance },
     { label: 'Staffing', amount: staffingCost(o) },
@@ -498,7 +666,8 @@ export function forecast(s: GameState, noise = 1): Forecast {
   const season = SEASON[mi] / SEASON_AVG;
   const mods = s.modifiers.reduce((a, x) => a * x.demand, 1);
   const rep = 0.75 + s.reputation / 100 * 0.4; // ~1.0 at reputation 62
-  let appeal = surf.appeal * zone.demand * hrs.demand * rep * s.awareness * mods * season * noise;
+  const live = s.live ? s.live.score : 0;
+  let appeal = surf.appeal * zone.demand * hrs.demand * rep * s.awareness * mods * season * noise * termsFor(s, 'flagship').draw * (1 + live * 0.08);
   if (hasUp(s, 'glass')) appeal *= 1.06;
   if (hasUp(s, 'scenery')) appeal *= 1.04;
   if (hasUp(s, 'bar')) appeal *= 1.05;
@@ -524,7 +693,7 @@ export function forecast(s: GameState, noise = 1): Forecast {
   }
   const demand = walkin + league + memberHeats + priv;
   const cap = capacity(s);
-  const downtime = downtimeRate(s);
+  const downtime = clamp(downtimeRate(s) - live * 0.02, 0, 0.6);
   const usable = cap * (1 - downtime);
   // Peak-hour crowding: some demand is lost before full capacity.
   const crowd = demand > usable * 0.7 ? usable * 0.7 + (demand - usable * 0.7) * 0.6 : demand;
@@ -548,8 +717,9 @@ export function forecast(s: GameState, noise = 1): Forecast {
   const util = cap ? heats / cap : 0;
   const bar = hasUp(s, 'bar') ? D.BAR_REVENUE * clamp(0.55 + util, 0.6, 1.15) : 0;
   const licensing = hasUp(s, 'license') ? 2500 + s.reputation * 40 : 0;
-  const louisville = hasUp(s, 'louisville') ? 30000 + Math.min(12, s.louisvilleMonths) * 1500 : 0;
-  const wear = wearPerHeat(s);
+  const lt = termsFor(s, 'louisville');
+  const louisville = hasUp(s, 'louisville') ? (30000 + Math.min(12, s.louisvilleMonths) * 1500) * lt.draw : 0;
+  const wear = wearPerHeat(s) * (1 - live * 0.15);
   const variable: Line[] = [
     { label: 'Crash & wear', amount: heats * wear },
     { label: 'Concessions COGS', amount: fnb * D.FNB_COGS },
@@ -562,7 +732,7 @@ export function forecast(s: GameState, noise = 1): Forecast {
     variable.push({ label: 'Alcohol fee (4%)', amount: bar * D.ALCOHOL_FEE });
   }
   if (licensing) variable.push({ label: 'Licensing kit costs', amount: licensing * 0.45 });
-  if (louisville) variable.push({ label: 'Louisville operations', amount: 24000 + louisville * 0.12 });
+  if (louisville) variable.push({ label: 'Louisville operations', amount: 24000 * lt.rent + louisville * 0.12 });
   return { capacity: cap, demand, heats, segments: seg, racing, fnb, bar, licensing, louisville, variable, fixed: fixedCosts(s), downtime, crash: opsCrash(s), wear, events: { one, two } };
 }
 
@@ -627,6 +797,7 @@ export function upgradeStatus(s: GameState, u: D.Upgrade): string | null {
   if (u.phase3 && s.month < D.PHASE3_MONTH) return `Unlocks in month ${D.PHASE3_MONTH}`;
   if (u.id === 'louisville' && s.month < D.LOUISVILLE_MONTH) return `Unlocks in month ${D.LOUISVILLE_MONTH}`;
   if (u.id === 'louisville' && !hasUp(s, 'bar')) return 'Requires the bar & kitchen';
+  if (u.id === 'louisville' && !hasAccess(s, 'louisville')) return 'Meet the broker first';
   if (s.cash < u.cost) return 'Not enough cash';
   return null;
 }
@@ -649,6 +820,8 @@ export function buyUpgrade(s: GameState, id: string, finance = false): string | 
     s.cash = round2(s.cash - u.cost);
   }
   s.upgrades.push(id);
+  if (id === 'bar') unlock(s, 'bar');
+  if (id === 'louisville') unlock(s, 'louisville');
   if (id === 'scenery') s.reputation = clamp(s.reputation + 4, 0, 100);
   if (id === 'glass') s.reputation = clamp(s.reputation + 5, 0, 100);
   s.log.unshift(`Installed ${u.name}.`);
@@ -751,6 +924,7 @@ function incident(s: GameState, news: string[]): number {
 export function nextMonth(s: GameState): MonthReport | string {
   if (s.phase !== 'operate') return 'The lounge is not operating.';
   if (s.decision) return 'Resolve the pending decision first.';
+  if (s.meeting) return 'Finish your meeting first.';
   const o = s.ops;
   const news: string[] = [];
   const incidentCost = incident(s, news);
@@ -823,6 +997,27 @@ export function nextMonth(s: GameState): MonthReport | string {
     reputation: s.reputation, breakEven: breakEvenHeats(s, f), news,
   };
   s.history.push(report);
+  s.live = null;
+  if (o.leagueNights > 0) {
+    for (const d of s.league) d.points += Math.round((5 + rand(s) * 20) * o.leagueNights);
+    if (s.month % 3 === 0) {
+      const champ = [...s.league].sort((a, b) => b.points - a.points)[0];
+      report.news.push(`${champ.name} won the RS200 Rally League season.`);
+      if (s.sponsored === champ.name) {
+        s.cash = round2(s.cash + 3000);
+        s.reputation = clamp(s.reputation + 3, 0, 100);
+        report.news.push(`Your sponsored driver ${champ.name} took the title: +$3,000 in merch and +3 reputation.`);
+      }
+      s.sponsored = null;
+      s.reputation = clamp(s.reputation + 1, 0, 100);
+      for (const d of s.league) d.points = 0;
+      unlock(s, 'season');
+    }
+  }
+  if (ebitda > 0) unlock(s, 'profit');
+  if (s.members >= 50) unlock(s, 'members');
+  if (report.util >= 0.5) unlock(s, 'half');
+  if (s.recovered >= s.launchFunding) unlock(s, 'payback');
   for (const n of news) s.log.unshift(n);
   s.log = s.log.slice(0, 40);
 
@@ -863,10 +1058,75 @@ function lose(s: GameState, why: string) {
   s.outcome = why;
 }
 
+// ---------------- Live play ----------------
+
+export function applyLive(s: GameState, performance: number): LiveResult {
+  // performance 0..1; 0.5 is neutral
+  const score = clamp((performance - 0.5) * 2, -1, 1);
+  const label = score > 0.5 ? 'Flawless shift' : score > 0.1 ? 'Solid shift' : score > -0.3 ? 'Rough shift' : 'Chaotic shift';
+  s.live = { score, label };
+  s.liveShifts++;
+  s.reputation = clamp(s.reputation + score * 1.5, 0, 100);
+  if (performance >= 0.9) unlock(s, 'marshal');
+  return s.live;
+}
+
+export const SPONSOR_COST = 750;
+export function sponsorDriver(s: GameState, name: string): string | null {
+  if (s.phase !== 'operate' || !s.ops.leagueNights) return 'Turn on league nights first.';
+  if (s.sponsored) return 'You already sponsor a driver this season.';
+  if (!s.league.some((d) => d.name === name)) return 'Unknown driver.';
+  if (s.cash < SPONSOR_COST) return 'Not enough cash.';
+  s.cash = round2(s.cash - SPONSOR_COST);
+  s.sponsored = name;
+  return null;
+}
+
+export function canDemo(s: GameState) {
+  return (s.phase === 'pilot' || s.phase === 'operate') && s.demoTurn !== clock(s);
+}
+export function applyDemo(s: GameState, laps: number, crashes: number): string {
+  if (!canDemo(s)) return 'You already ran a demo this turn.';
+  s.demoTurn = clock(s);
+  const pts = Math.max(0, laps - crashes * 0.25);
+  if (pts <= 0) { s.reputation = clamp(s.reputation - 1, 0, 100); return 'The demo fizzled. Reputation dipped.'; }
+  const gain = clamp(pts * 0.6, 0, 4);
+  s.reputation = clamp(s.reputation + gain, 0, 100);
+  if (s.phase === 'pilot') {
+    const add = Math.round(pts * 8);
+    s.pilot.signups += add;
+    s.pilot.awareness = Math.min(0.45, s.pilot.awareness + pts * 0.01);
+    if (laps >= 5) unlock(s, 'driver');
+    return `Demo drew ${add} new QR signups and +${gain.toFixed(1)} reputation.`;
+  }
+  s.modifiers.push({ label: 'Demo heat buzz', demand: 1 + clamp(pts * 0.01, 0, 0.06), months: 1 });
+  if (laps >= 5) unlock(s, 'driver');
+  return `Demo heat buzz: +${gain.toFixed(1)} reputation and more demand this month.`;
+}
+
+export const ACHIEVEMENTS: { id: string; name: string; desc: string }[] = [
+  { id: 'handshake', name: 'Handshake deal', desc: 'Win access to a venue.' },
+  { id: 'closer', name: 'Smooth talker', desc: 'Land great terms in a meeting.' },
+  { id: 'soldout', name: 'Sold out', desc: 'Fill every slot at a pilot weekend.' },
+  { id: 'marshal', name: 'Pit boss', desc: 'Score 90% or better on a live shift.' },
+  { id: 'driver', name: 'Hot lap', desc: 'Complete 5 laps in a demo heat.' },
+  { id: 'grandopening', name: 'Grand opening', desc: 'Open the flagship lounge.' },
+  { id: 'profit', name: 'In the black', desc: 'Post a profitable month.' },
+  { id: 'season', name: 'League champion', desc: 'Finish an RS200 Rally League season.' },
+  { id: 'members', name: 'Regulars', desc: 'Reach 50 members.' },
+  { id: 'half', name: 'Half full', desc: 'Hit 50% utilization.' },
+  { id: 'payback', name: 'Paid back', desc: 'Recover the launch funding.' },
+  { id: 'bar', name: 'Last call', desc: 'Open the bar & kitchen.' },
+  { id: 'louisville', name: 'Derby City', desc: 'Open in Louisville.' },
+];
+function unlock(s: GameState, id: string) {
+  if (!s.achievements.includes(id)) s.achievements.push(id);
+}
+
 export function score(s: GameState) {
   const ebitda = s.history.reduce((a, r) => a + r.ebitda, 0) + s.pilot.results.reduce((a, r) => a + r.profit, 0);
   const bonus = (hasUp(s, 'louisville') ? 50000 : 0) + (hasUp(s, 'license') ? 20000 : 0) + (hasUp(s, 'glass') ? 10000 : 0);
-  return Math.max(0, Math.round(ebitda + bonus + s.reputation * 500));
+  return Math.max(0, Math.round(ebitda + bonus + s.reputation * 500 + s.achievements.length * 2500));
 }
 
 export function money(v: number) {
@@ -880,6 +1140,15 @@ export function deserialize(raw: string | null): GameState | null {
   try {
     const s = JSON.parse(raw) as GameState;
     if (s?.version !== 1 || !s.pilot || !s.ops || !s.build || !Array.isArray(s.history) || !D.SCENARIOS[s.scenario]) return null;
+    if (!s.deals) {
+      const fresh = newGame(s.scenario);
+      s.deals = {}; s.meeting = null; s.live = null; s.demoTurn = -1; s.achievements = []; s.league = fresh.league; s.liveShifts = 0;
+      // Older saves keep access to venues they could already use.
+      for (const sc of SCENES) if (sc.id !== 'louisville' || s.upgrades.includes('louisville')) {
+        if (sc.id === 'landlord' && s.phase === 'pilot') continue;
+        s.deals[sc.id] = { status: 'open', terms: baseTerms(), retryAt: 0, great: false };
+      }
+    }
     return s;
   } catch { return null; }
 }
