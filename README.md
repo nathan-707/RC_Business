@@ -1,0 +1,35 @@
+# Loose RC — FPV Racing Lounge Tycoon
+
+A browser business simulation based on the Loose RC business plan. You take an indoor FPV RC racing lounge in Elizabethtown, Kentucky from a portable pilot to a flagship venue and a Louisville expansion.
+
+## Run locally
+
+Requires Node.js 20.19+ or 22.12+.
+
+```bash
+npm install
+npm run dev      # http://localhost:5173
+npm test         # core simulation tests
+npm run build    # type-check and build to dist/
+npm run preview  # serve the production build
+```
+
+Progress is saved in the browser's localStorage.
+
+## How to play
+
+1. **Pilot.** Spend founder cash on the $10,053.90 portable kit and run up to 12 pilot weekends at local venues. Outdoor pop-ups open in late March. Pass the validation gates: 600 paid heats, crash repairs at or below 4%, repeat conversion of at least 35%, motion sickness under 5%, at least 70% willingness to pay at $15 or more, and the HDZero bench test.
+2. **Buildout.** Raise the $190,812 launch pool with an SBA 7(a) loan or all-equity partners. Pick a location and track surface, and trim optional items from the $85,487 buildout budget.
+3. **Flagship.** Each turn is one month. Six cockpits running four heats an hour over 256 hours give 6,144 heats of capacity. Manage pricing, bundles, league nights, memberships, private Grand Prix events, marketing, staffing, speed caps and fleet upkeep against $17,554 of monthly fixed costs.
+4. **Expansion.** From month 18, build the $135,000 bar and kitchen, the acoustic glass wall and a hardware licensing program. From month 24, open a Louisville location.
+
+**Win** within 36 months by recovering the launch funding, opening the bar and kitchen and the Louisville location, averaging 40% utilization, and posting three profitable months in a row. **Lose** if cash runs out, the pilot fails, reputation collapses or time runs out.
+
+## Code layout
+
+- `src/sim/data.ts` holds the business plan figures.
+- `src/sim/game.ts` is the simulation.
+- `src/main.ts` and `src/track.ts` render the interface and the animated track.
+- `tests/game.test.ts` covers the simulation.
+
+Figures the plan does not specify, such as pilot venue turnout, upgrade prices, licensing income and the Louisville location's economics, are gameplay assumptions.
