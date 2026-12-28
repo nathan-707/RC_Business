@@ -25,10 +25,14 @@ Progress is saved in the browser's localStorage.
 
 **Win** within 36 months by recovering the launch funding, opening the bar and kitchen and the Louisville location, averaging 40% utilization, and posting three profitable months in a row. **Lose** if cash runs out, the pilot fails, reputation collapses or time runs out.
 
+## In-world play
+
+Each venue is drawn as its own scene with a crowd and seated racers. Travel between pilot venues on the town map. Tap the stations along the bottom of a scene to manage tickets, speed, crew, gear, marketing and expansion. Guests comment in speech bubbles on your prices, staffing and what happens on track.
+
 ## Meetings and live play
 
 - **Venue meetings.** Each pilot venue, the flagship landlord and the Louisville broker is a fictional contact you meet in a cut scene. Your answers decide whether they let you in and whether you get lower rent, a different revenue share or bigger crowds. A refusal can be retried on the next turn.
-- **Live pit shift.** Instead of auto-running a turn, handle crashes, low batteries and signal drops in real time. Your result changes crashes, wear and turnout for that turn.
+- **Race day.** Run each turn live in the venue scene by fixing crashes, low batteries and signal drops and serving waiting guests. Your result changes crashes, wear and turnout for that turn. You can also skip to results.
 - **Demo heat.** Drive an RC car yourself once per turn to earn signups, reputation or a demand boost.
 - **League and achievements.** Sponsor a driver in the RS200 Rally League and unlock achievements that add to your score.
 
@@ -38,7 +42,8 @@ Progress is saved in the browser's localStorage.
 - `src/sim/game.ts` is the simulation.
 - `src/sim/scenes.ts` holds the venue contacts and their dialogue.
 - `src/cutscene.ts` and `src/live.ts` render meetings and the real-time minigames.
-- `src/main.ts` and `src/track.ts` render the interface and the animated track.
+- `src/sim/chatter.ts` picks what customers say.
+- `src/main.ts` and `src/world.ts` render the interface and the venue scenes.
 - `tests/game.test.ts` covers the simulation.
 
 Figures the plan does not specify, such as pilot venue turnout, upgrade prices, licensing income and the Louisville location's economics, are gameplay assumptions.

@@ -1,6 +1,5 @@
 // Real-time minigames played on a canvas overlay.
 
-const COLORS = ['#f1f5f9', '#ef4444', '#38bdf8', '#facc15', '#22c55e', '#f97316', '#a78bfa', '#f472b6'];
 const W = 900, H = 560;
 
 export function trackPoint(u: number): [number, number] {
@@ -65,112 +64,6 @@ function button(label: string, cls: string, fn: () => void) {
   const b = document.createElement('button');
   b.className = cls; b.textContent = label; b.onclick = fn;
   return b;
-}
-
-type Issue = 'crash' | 'battery' | 'signal';
-const ISSUE: Record<Issue, { label: string; color: string; icon: string }> = {
-  crash: { label: 'Crash! Swap spare', color: '#ef4444', icon: '!' },
-  battery: { label: 'Low battery', color: '#facc15', icon: '⚡' },
-  signal: { label: 'Signal drop', color: '#38bdf8', icon: '~' },
-};
-
-export function playShift(opts: { cars: number; crashRate: number; spares: number; onDone: (perf: number | null) => void }) {
-  const sh = shell('Live pit shift', 'Click or tap each problem on the track before its timer runs out. Crashes need a spare car, which recharges after a few seconds.');
-  const DURATION = 20;
-  const cars = Array.from({ length: Math.max(2, opts.cars) }, (_, i) => ({ u: i / Math.max(2, opts.cars), v: 0.07 + i * 0.004, issue: null as Issue | null, ttl: 0, x: 0, y: 0 }));
-  let t = 0, fixed = 0, missed = 0, combo = 0, best = 0;
-  let spares = Math.max(2, opts.spares);
-  const maxSpares = spares;
-  let recharge = 0;
-  let next = 1;
-  let running = false, raf = 0, last = 0;
-  const pops: { x: number; y: number; text: string; life: number; color: string }[] = [];
-  const rate = 0.9 + Math.min(1.2, opts.crashRate * 20);
-
-  const end = (perf: number | null) => { running = false; cancelAnimationFrame(raf); sh.close(); opts.onDone(perf); };
-
-  const frame = (now: number) => {
-    const dt = Math.min(0.05, (now - last) / 1000); last = now;
-    if (running) {
-      t += dt;
-      next -= dt;
-      if (next <= 0 && t < DURATION - 1.5) {
-        const free = cars.filter((c) => !c.issue);
-        if (free.length) {
-          const c = free[Math.floor(Math.random() * free.length)];
-          const roll = Math.random();
-          c.issue = roll < 0.4 ? 'crash' : roll < 0.8 ? 'battery' : 'signal';
-          c.ttl = 3;
-        }
-        next = (0.8 + Math.random() * 0.8) / rate;
-      }
-      if (spares < maxSpares) { recharge += dt; if (recharge > 1.5) { spares++; recharge = 0; } }
-      for (const c of cars) {
-        if (c.issue) {
-          c.ttl -= dt;
-          if (c.ttl <= 0) { c.issue = null; missed++; combo = 0; pops.push({ x: c.x, y: c.y, text: 'Missed', life: 1, color: '#fb7185' }); }
-        } else c.u = (c.u + c.v * dt) % 1;
-      }
-      if (t >= DURATION) {
-        running = false;
-        const total = fixed + missed;
-        const perf = total ? fixed / total : 0.5;
-        sh.foot.replaceChildren(button('See results', 'primary big', () => end(perf)));
-        const p = document.createElement('p');
-        p.textContent = `You handled ${fixed} of ${total} problems. Best streak: ${best}.`;
-        sh.foot.prepend(p);
-        (sh.foot.querySelector('button') as HTMLButtonElement).focus();
-      }
-    }
-    const c = sh.ctx;
-    drawTrack(c);
-    cars.forEach((car, i) => {
-      const [x, y] = trackPoint(car.u); const [x2, y2] = trackPoint(car.u + 0.004);
-      const ang = Math.atan2(y2 - y, x2 - x);
-      const lane = ((i % 3) - 1) * 22;
-      car.x = x - Math.sin(ang) * lane; car.y = y + Math.cos(ang) * lane;
-      drawCar(c, car.x, car.y, car.issue === 'crash' ? ang + 1.2 : ang, COLORS[i % COLORS.length]);
-      if (car.issue) {
-        const is = ISSUE[car.issue];
-        c.strokeStyle = is.color; c.lineWidth = 5;
-        c.beginPath(); c.arc(car.x, car.y, 30, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (car.ttl / 3)); c.stroke();
-        c.fillStyle = is.color; c.beginPath(); c.arc(car.x, car.y - 44, 14, 0, Math.PI * 2); c.fill();
-        c.fillStyle = '#111'; c.font = 'bold 18px system-ui'; c.textAlign = 'center'; c.fillText(is.icon, car.x, car.y - 38);
-        c.fillStyle = '#fff'; c.font = '600 13px system-ui'; c.fillText(is.label, car.x, car.y + 48);
-      }
-    });
-    for (const p of pops) { p.life -= dt; c.globalAlpha = Math.max(0, p.life); c.fillStyle = p.color; c.font = 'bold 16px system-ui'; c.textAlign = 'center'; c.fillText(p.text, p.x, p.y - 60 - (1 - p.life) * 30); c.globalAlpha = 1; }
-    while (pops.length && pops[0].life <= 0) pops.shift();
-    c.textAlign = 'center'; c.fillStyle = 'rgba(255,255,255,.75)'; c.font = '700 22px system-ui';
-    c.fillText(running ? `${Math.ceil(DURATION - t)}s` : t >= DURATION ? 'Shift over' : 'Ready?', W / 2, H / 2);
-    c.font = '14px system-ui'; c.fillText(`Spare cars ready: ${spares}/${maxSpares}`, W / 2, H / 2 + 26);
-    sh.hud.textContent = `Fixed ${fixed} · Missed ${missed} · Streak ${combo}`;
-    raf = requestAnimationFrame(frame);
-  };
-
-  sh.canvas.addEventListener('pointerdown', (e) => {
-    if (!running) return;
-    const r = sh.canvas.getBoundingClientRect();
-    const x = ((e.clientX - r.left) / r.width) * W, y = ((e.clientY - r.top) / r.height) * H;
-    let target: (typeof cars)[number] | null = null, bd = 60;
-    for (const c of cars) if (c.issue) { const d = Math.hypot(c.x - x, c.y - y); if (d < bd) { bd = d; target = c; } }
-    if (!target) return;
-    if (target.issue === 'crash') {
-      if (spares <= 0) { pops.push({ x: target.x, y: target.y, text: 'No spare ready', life: 0.8, color: '#fbbf24' }); return; }
-      spares--;
-    }
-    target.issue = null; fixed++; combo++; best = Math.max(best, combo);
-    pops.push({ x: target.x, y: target.y, text: combo > 2 ? `Streak x${combo}` : 'Fixed', life: 0.8, color: '#34d399' });
-  });
-
-  const start = button('Start shift', 'primary big', () => {
-    running = true;
-    sh.foot.replaceChildren(button('Abandon shift', 'ghost', () => end(null)));
-  });
-  sh.foot.append(start, button('Skip', 'ghost', () => end(null)));
-  start.focus();
-  last = performance.now();
-  raf = requestAnimationFrame(frame);
 }
 
 export function playDemo(opts: { onDone: (r: { laps: number; crashes: number } | null) => void }) {
